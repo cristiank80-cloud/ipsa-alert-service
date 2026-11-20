@@ -510,6 +510,28 @@ TICKERS_USA = [
     "LFST", "TGTX",
 
     # -----------------------------------------------------------------------
+    # AGREGADAS A PEDIDO DE CRISTIAN (20-nov-2026)
+    # -----------------------------------------------------------------------
+    #   KNSA -- Kiniksa Pharmaceuticals International, plc (Nasdaq). Biofarma
+    #           comercial; vive de ARCALYST (rilonacept), para la pericarditis
+    #           recurrente. Con sede en Londres, pero informa a la SEC con
+    #           10-K/10-Q como una empresa de EE.UU. Accion normal: NO es ETF.
+    #   CON  -- Concentra Group Holdings Parent (NYSE). La mayor red de salud
+    #           ocupacional de EE.UU.: accidentes del trabajo, examenes
+    #           preocupacionales y test de drogas, pagados por empleadores y
+    #           seguros laborales. Separada de Select Medical; cotiza desde
+    #           el 25-jul-2024. Accion normal: NO es ETF.
+    #
+    # Las dos salieron verdes en el analisis del 20-11-2026. Ninguna es del
+    # S&P 500 ni del Nasdaq-100, asi que este es el unico lugar que las mete
+    # a UNIVERSO_ANALISIS (541 -> 543). Las dos tienen mas de un ano de
+    # historial, asi que la SMA100 y la fuerza relativa salen completas. La
+    # grilla pasa de 230 a 232. Igual que las anteriores, se agrega sin
+    # sacar nada; si aparecen 429 de Yahoo y tarjetas en "Calculando...",
+    # ahi toca recortar.
+    "KNSA", "CON",
+
+    # -----------------------------------------------------------------------
     # LOS ETF DE SECTOR E INDUSTRIA (27-ago-2026)
     # -----------------------------------------------------------------------
     # Son los mismos 23 que Explorar mide en el paso 1 -- ITA e IYT ya
