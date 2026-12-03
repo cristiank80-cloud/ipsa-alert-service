@@ -532,6 +532,20 @@ TICKERS_USA = [
     "KNSA", "CON",
 
     # -----------------------------------------------------------------------
+    # AGREGADA A PEDIDO DE CRISTIAN (3-dic-2026): "incluir eton"
+    # -----------------------------------------------------------------------
+    #   ETON -- Eton Pharmaceuticals (Nasdaq). Farmaceutica de enfermedades
+    #           raras: ALKINDI SPRINKLE (hidrocortisona pediatrica para la
+    #           insuficiencia suprarrenal), Increlex y otros de nicho.
+    #           Accion normal: NO es ETF. Cotiza desde nov-2018, asi que
+    #           tiene historial de sobra.
+    #
+    # No es del S&P 500 ni del Nasdaq-100: este es el unico lugar que la
+    # mete a UNIVERSO_ANALISIS (543 -> 544). La grilla pasa de 232 a 233,
+    # sin sacar nada; si aparecen 429 de Yahoo, ahi toca recortar.
+    "ETON",
+
+    # -----------------------------------------------------------------------
     # LOS ETF DE SECTOR E INDUSTRIA (27-ago-2026)
     # -----------------------------------------------------------------------
     # Son los mismos 23 que Explorar mide en el paso 1 -- ITA e IYT ya
