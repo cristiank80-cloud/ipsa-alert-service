@@ -3142,5 +3142,12 @@ def sync_health():
         }), 500
 
 
+# ========================================================================
+# PRE-APERTURA (9-dic-2026) -- informe diario de las 08:00, ver pre_apertura.py
+# ========================================================================
+import pre_apertura
+pre_apertura.registrar(app, leer_objetivos=_leer_objetivos, en_segundo_plano=_en_segundo_plano)
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
