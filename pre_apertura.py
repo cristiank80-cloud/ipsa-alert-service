@@ -109,6 +109,25 @@ def _cargar_de_github():
     _estado["cargado"] = True
 
 
+_carga_lock = threading.Lock()
+
+
+def _asegurar_carga():
+    """
+    Carga el historial desde GitHub si todavia no se hizo EN ESTE PROCESO.
+    No basta con lanzarla al importar: si gunicorn importa la app y despues
+    crea el worker (preload), el hilo lanzado al importar no existe en el
+    worker y la carga nunca termina (visto el 9-dic-2026: "cargado": false
+    para siempre). Se llama desde cada endpoint; la primera vez baja el
+    archivo (maximo ~20 s) y las demas no hacen nada.
+    """
+    if _estado["cargado"]:
+        return
+    with _carga_lock:
+        if not _estado["cargado"]:
+            _cargar_de_github()
+
+
 def _guardar_en_github():
     gh = _gh()
     if not gh:
@@ -298,6 +317,7 @@ def recibir():
     except ValueError as ex:
         return jsonify({"ok": False, "error": str(ex)}), 400
 
+    _asegurar_carga()
     with _lock:
         previo = next((h for h in _estado["datos"].get("historial", []) if h.get("fecha") == inf["fecha"]), None)
     # El correo sale una sola vez por fecha, aunque la tarea reintente el POST
@@ -324,13 +344,7 @@ def recibir():
 @bp.route("/pre-apertura", methods=["GET"])
 def entregar():
     """Publico: la pestana "Hoy" de la app lo pide al abrirse."""
-    if not _estado["cargado"]:
-        # Recien despertado: la carga desde GitHub va en segundo plano;
-        # se espera un poco para no contestar "no hay" en falso.
-        for _ in range(30):
-            if _estado["cargado"]:
-                break
-            time.sleep(0.3)
+    _asegurar_carga()
     hoy = datetime.now(TZ_CHILE).strftime("%Y-%m-%d")
     with _lock:
         hist = list(_estado["datos"].get("historial", []))
@@ -362,6 +376,7 @@ def mis_tickets():
 
 @bp.route("/pre-apertura/estado", methods=["GET"])
 def estado():
+    _asegurar_carga()
     hist = _estado["datos"].get("historial", [])
     return jsonify({"cargado": _estado["cargado"], "ultima_fecha": hist[0]["fecha"] if hist else None,
                     "dias_guardados": len(hist), "ultimo_guardado_github": _estado["ultimo_guardado"],
@@ -369,8 +384,9 @@ def estado():
                     "token_propio": bool(os.environ.get("PRE_APERTURA_TOKEN"))})
 
 
-def registrar(app, leer_objetivos, en_segundo_plano):
+def registrar(app, leer_objetivos, en_segundo_plano=None):
+    # en_segundo_plano se acepta por compatibilidad con server.py pero ya no
+    # se usa: la carga es perezosa (ver _asegurar_carga).
     global _leer_objetivos
     _leer_objetivos = leer_objetivos
     app.register_blueprint(bp)
-    en_segundo_plano("pre-apertura-carga", _cargar_de_github)
