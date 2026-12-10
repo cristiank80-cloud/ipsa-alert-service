@@ -15,6 +15,9 @@ POST. Este modulo solo:
   3. se lo entrega a la app (pestana "Hoy") con GET /pre-apertura,
   4. le da a la tarea la lista de posiciones de Mi Cartera
      (GET /pre-apertura/mis-tickets) para la seccion "Mis tickets".
+     Si el servidor se reinicio y la app todavia no reenvia los objetivos,
+     entrega la ULTIMA lista conocida (10-dic-2026, a pedido de Cristian),
+     marcada "fuente": "respaldo" con su fecha -- ver _recordar_posiciones().
 
 REGLA DEL PROYECTO: nada inventado. El servidor no agrega ni un dato de
 mercado; publica lo que llego, con las fuentes que trajo. Si un dia no llega
@@ -334,7 +337,10 @@ def recibir():
         hist = [h for h in _estado["datos"].get("historial", []) if h.get("fecha") != inf["fecha"]]
         hist.insert(0, inf)
         hist.sort(key=lambda h: h["fecha"], reverse=True)
-        _estado["datos"] = {"ultimo": hist[0], "historial": hist[:HISTORIAL_MAX]}
+        # Se conservan las demas llaves (ultimas_posiciones): reemplazar el
+        # dict entero las borraria del archivo en GitHub.
+        _estado["datos"]["ultimo"] = hist[0]
+        _estado["datos"]["historial"] = hist[:HISTORIAL_MAX]
 
     guardado = _guardar_en_github()
     return jsonify({"ok": True, "fecha": inf["fecha"], "correo": correo,
@@ -359,26 +365,78 @@ def entregar():
     })
 
 
-@bp.route("/pre-apertura/mis-tickets", methods=["GET"])
-def mis_tickets():
-    """Posiciones abiertas de Mi Cartera (las que la app sincroniza con 'pos')."""
-    if not _autorizado():
-        return jsonify({"error": "no autorizado"}), 401
+def _posiciones_en_vivo():
     salida = []
     for ticker, o in sorted((_leer_objetivos() or {}).items()):
         if isinstance(o, dict) and o.get("pos"):
             salida.append({"ticker": ticker, "mercado": o.get("mercado"),
                            "compra": o["pos"].get("compra"), "desde": o["pos"].get("desde"),
                            "stop": o.get("baja"), "objetivo": o.get("sube")})
-    return jsonify({"posiciones": salida, "n": len(salida),
-                    "nota": "Vacio = el servidor se reinicio y la app aun no reenvia los objetivos (se repone al abrirla)."})
+    return salida
+
+
+def _recordar_posiciones(salida=None):
+    """
+    Guarda la ultima lista NO vacia de posiciones en pre-apertura.json
+    (10-dic-2026). El disco de Render es efimero y el servicio se duerme cada
+    noche: a las 07:35, cuando corre la tarea, alertas_precio.json casi
+    siempre esta vacio porque la app aun no se abre. Con esto la tarea usa la
+    ultima foto conocida en vez de quedarse sin "Mis tickets".
+
+    Se llama cada vez que la app manda sus objetivos (POST /alertas-precio,
+    enganchado con after_request en registrar()) y cuando la tarea pide la
+    lista y la hay en vivo. Solo escribe en GitHub si la lista CAMBIO: la app
+    reenvia objetivos a menudo y no tiene sentido un commit por cada uno.
+    El archivo vive en el repo PRIVADO de la sincronizacion; GET /pre-apertura
+    (publico) no expone esta llave.
+    """
+    try:
+        salida = _posiciones_en_vivo() if salida is None else salida
+        if not salida:
+            return False
+        _asegurar_carga()
+        with _lock:
+            previo = (_estado["datos"].get("ultimas_posiciones") or {}).get("posiciones")
+            if previo == salida:
+                return False
+            _estado["datos"]["ultimas_posiciones"] = {
+                "al": datetime.now(TZ_CHILE).isoformat(timespec="minutes"),
+                "posiciones": salida}
+        return _guardar_en_github()
+    except Exception as e:
+        _estado["ultimo_error"] = f"no se pudo recordar las posiciones: {e}"
+        return False
+
+
+@bp.route("/pre-apertura/mis-tickets", methods=["GET"])
+def mis_tickets():
+    """Posiciones abiertas de Mi Cartera; si no hay en vivo, la ultima foto guardada."""
+    if not _autorizado():
+        return jsonify({"error": "no autorizado"}), 401
+    salida = _posiciones_en_vivo()
+    if salida:
+        _recordar_posiciones(salida)
+        return jsonify({"posiciones": salida, "n": len(salida), "fuente": "en_vivo"})
+    _asegurar_carga()
+    with _lock:
+        guardadas = dict(_estado["datos"].get("ultimas_posiciones") or {})
+    pos = guardadas.get("posiciones") or []
+    if pos:
+        return jsonify({"posiciones": pos, "n": len(pos), "fuente": "respaldo", "al": guardadas.get("al"),
+                        "nota": "El servidor se reinicio y la app aun no reenvia los objetivos: "
+                                "esta es la ultima lista conocida, con la fecha de 'al'."})
+    return jsonify({"posiciones": [], "n": 0, "fuente": "ninguna",
+                    "nota": "Vacio = el servidor se reinicio, la app aun no reenvia los objetivos "
+                            "y no hay ninguna lista guardada todavia (se repone al abrirla)."})
 
 
 @bp.route("/pre-apertura/estado", methods=["GET"])
 def estado():
     _asegurar_carga()
     hist = _estado["datos"].get("historial", [])
+    up = _estado["datos"].get("ultimas_posiciones") or {}
     return jsonify({"cargado": _estado["cargado"], "ultima_fecha": hist[0]["fecha"] if hist else None,
+                    "posiciones_guardadas": len(up.get("posiciones") or []), "posiciones_al": up.get("al"),
                     "dias_guardados": len(hist), "ultimo_guardado_github": _estado["ultimo_guardado"],
                     "ultimo_error": _estado["ultimo_error"],
                     "token_propio": bool(os.environ.get("PRE_APERTURA_TOKEN"))})
@@ -390,3 +448,12 @@ def registrar(app, leer_objetivos, en_segundo_plano=None):
     global _leer_objetivos
     _leer_objetivos = leer_objetivos
     app.register_blueprint(bp)
+
+    @app.after_request
+    def _tras_objetivos(resp):
+        # Cada vez que la app manda sus objetivos con exito, se recuerda la
+        # lista de posiciones -- en un hilo, para no demorar la respuesta con
+        # el PUT a GitHub. No toca server.py.
+        if request.method == "POST" and request.path == "/alertas-precio" and resp.status_code == 200:
+            threading.Thread(target=_recordar_posiciones, daemon=True).start()
+        return resp
