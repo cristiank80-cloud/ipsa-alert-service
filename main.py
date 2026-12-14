@@ -546,6 +546,21 @@ TICKERS_USA = [
     "ETON",
 
     # -----------------------------------------------------------------------
+    # AGREGADA A PEDIDO DE CRISTIAN (14-dic-2026): "incluir VCEL"
+    # -----------------------------------------------------------------------
+    #   VCEL -- Vericel Corp (Nasdaq). Medicina regenerativa: MACI
+    #           (cartilago de rodilla cultivado a partir de celulas del
+    #           propio paciente), Epicel (piel cultivada para grandes
+    #           quemados) y NexoBrid (desbridamiento enzimatico de
+    #           quemaduras). Accion normal: NO es ETF. Cotiza hace muchos
+    #           anos (ex Aastrom Biosciences), asi que tiene historial de sobra.
+    #
+    # No es del S&P 500 ni del Nasdaq-100: este es el unico lugar que la
+    # mete a UNIVERSO_ANALISIS. La grilla sube una tarjeta, sin sacar nada;
+    # si aparecen 429 de Yahoo, ahi toca recortar.
+    "VCEL",
+
+    # -----------------------------------------------------------------------
     # LOS ETF DE SECTOR E INDUSTRIA (27-ago-2026)
     # -----------------------------------------------------------------------
     # Son los mismos 23 que Explorar mide en el paso 1 -- ITA e IYT ya
