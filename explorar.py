@@ -71,6 +71,7 @@ import time
 import requests
 
 import data_source
+import fuente_alpaca
 import fuente_tradingview
 import fundamentales_sec
 import indicador_fuerza_fase
@@ -233,6 +234,12 @@ USAR_TRADINGVIEW = __import__("os").environ.get("EXPLORAR_USAR_TRADINGVIEW", "1"
 # EXPLORAR_TOPE_SEC_SEG es el tiempo maximo que una corrida le dedica; lo que
 # no alcance queda en cache 3 dias y la proxima corrida sigue desde ahi.
 USAR_SEC = __import__("os").environ.get("EXPLORAR_USAR_SEC", "1") != "0"
+# Alpaca como respaldo de TradingView para precio, medias y volumen
+# (17-dic-2026, ver fuente_alpaca.py). Necesita ALPACA_API_KEY_ID y
+# ALPACA_API_SECRET_KEY en Render; sin ellas, o con EXPLORAR_USAR_ALPACA=0,
+# todo sigue por Yahoo como antes.
+USAR_ALPACA = __import__("os").environ.get("EXPLORAR_USAR_ALPACA", "1") != "0"
+TOPE_ALPACA_SEG = int(__import__("os").environ.get("EXPLORAR_TOPE_ALPACA_SEG", 240))
 TOPE_SEC_SEG = int(__import__("os").environ.get("EXPLORAR_TOPE_SEC_SEG", 180))
 TAM_LOTE = int(__import__("os").environ.get("EXPLORAR_TAM_LOTE", 40))
 
@@ -806,20 +813,34 @@ def _respaldo_sec(tickers, metricas, fund, metodo):
     return set(datos), diag
 
 
-def _notas_fuentes(diag_tv, diag_sec, tv):
-    """Las notas que dicen de donde salieron los fundamentales cuando
-    TradingView no estuvo, y como le fue a la SEC."""
+def _notas_fuentes(diag_tv, diag_sec, tv, diag_alpaca=None):
+    """Las notas que dicen de donde salieron los datos cuando TradingView no
+    estuvo, y como les fue a Alpaca y a la SEC."""
     notas = []
     s = diag_sec or {}
+    a = diag_alpaca or {}
     if USAR_TRADINGVIEW and not tv:
         motivo = (diag_tv or {}).get("motivo") or "sin respuesta"
+        if a.get("conDatos"):
+            precios = (f"Precio, medias y volumen salieron de Alpaca ({a['conDatos']} acciones en "
+                       f"{round(a.get('segundos') or 0)} s, barras diarias de todo el mercado)"
+                       + (f"; {a['sinPedir']} no alcanzaron y fueron por Yahoo" if a.get("sinPedir") else "")
+                       + "; ")
+        else:
+            precios = ("Precio, medias y volumen salieron de Yahoo, un historial por acción "
+                       "(más lento y con tope de tiempo); ")
         notas.append(
-            f"TradingView no respondió ({motivo}). Precio, medias y volumen salieron de "
-            f"Yahoo, un historial por acción (más lento y con tope de tiempo); "
+            f"TradingView no respondió ({motivo}). " + precios
             + ("capitalización, crecimiento y sector, de la SEC (los estados 10-K y 10-Q "
                "que cada empresa entrega al regulador), y lo que faltó, de Yahoo y Nasdaq."
                if s.get("conDatos") else
                "los fundamentales, de lo que alcanzaron a dar Yahoo y Nasdaq."))
+        if a and a.get("ok") is False:
+            notas.append(f"Alpaca no se pudo usar: {a.get('motivo')}.")
+        elif not a and USAR_ALPACA and not fuente_alpaca.configurado():
+            notas.append("Con las claves de Alpaca en Render (ALPACA_API_KEY_ID y "
+                         "ALPACA_API_SECRET_KEY), el precio y las medias saldrían en uno o dos "
+                         "minutos en vez de un historial de Yahoo por acción.")
     if s.get("pedidas"):
         txt = (f"SEC: {s.get('conDatos', 0)} de {s['pedidas']} con datos "
                f"({s.get('desdeCache', 0)} de la caché) · capitalización en "
@@ -891,7 +912,7 @@ def _comparar_lote(metricas, cuantas=None):
     # "tradingview" tambien se audita: es la fuente nueva y la que menos se
     # conoce. La muestra se compara contra la serie de Yahoo, igual que el lote.
     del_lote = sorted(t for t, m in metricas.items()
-                      if (m or {}).get("fuente") in ("lote", "tradingview"))
+                      if (m or {}).get("fuente") in ("lote", "tradingview", "alpaca"))
     if not cuantas or not del_lote:
         return None
     # Las mas liquidas primero: son las que de verdad van a salir como
@@ -1271,7 +1292,27 @@ def _analizar(universo, serie_5y, indice_5y, umbrales, nucleo=None, rotacion=Non
         print(f"[explorar] TradingView: {len(metricas)} acciones con precio y "
               f"medias en {diag_tv.get('segundos')} s. Universo: {len(universo)}.")
 
-    if USAR_LOTE and not tv:
+    # ---- Paso 2a'' · Alpaca, si TradingView no respondio (17-dic-2026) -----
+    # Barras diarias de muchas acciones por peticion: el universo entero en uno
+    # o dos minutos, en vez de un historial de Yahoo por accion con tope de 6.
+    # El nucleo va primero: si el tope de tiempo corta, lo que falta es del
+    # resto del mercado, y sigue por el camino de siempre.
+    diag_alpaca = None
+    if not tv and USAR_ALPACA and fuente_alpaca.configurado():
+        nucleo_primero = sorted(universo, key=lambda t: t not in set(nucleo or ()))
+
+        def _av_alpaca(n, total):
+            _set(f"TradingView no respondió: precio y medias en Alpaca, tanda {n} de {total}…",
+                 20 + int(10 * n / max(1, total)))
+
+        _set(f"TradingView no respondió: precio y medias de {len(universo)} acciones en Alpaca…", 20)
+        try:
+            metricas, diag_alpaca = fuente_alpaca.metricas(nucleo_primero, TOPE_ALPACA_SEG, _av_alpaca)
+        except Exception as e:
+            print(f"[explorar] Alpaca no se pudo usar: {e}")
+            metricas, diag_alpaca = {}, {"ok": False, "motivo": str(e)}
+
+    if USAR_LOTE and not tv and not metricas:
         _set(f"Precio y medias de {len(universo)} acciones, de a "
              f"{TAM_LOTE} por petición…", 20)
         try:
@@ -1815,6 +1856,9 @@ def _analizar(universo, serie_5y, indice_5y, umbrales, nucleo=None, rotacion=Non
                                    if (m or {}).get("fuente") == "lote"),
             "metricasPorSerie": sum(1 for m in metricas.values()
                                     if (m or {}).get("fuente") == "serie"),
+            "metricasPorAlpaca": sum(1 for m in metricas.values()
+                                     if (m or {}).get("fuente") == "alpaca"),
+            "diagAlpaca": diag_alpaca,
             "diagLote": diag_lote,
             "comparacionLote": comparacion,
             "sinDatoFundamental": sin_dato,
@@ -1878,7 +1922,7 @@ def _analizar(universo, serie_5y, indice_5y, umbrales, nucleo=None, rotacion=Non
             f"es comparable con TradingView. No es que no hubiera candidatas: es que "
             f"no se pudieron evaluar."
         ] if diag_fund.get("pedidos") and diag_fund.get("conCapitalizacion") == 0 else [])
-        + _notas_fuentes(diag_tv, diag_sec, tv) + ([
+        + _notas_fuentes(diag_tv, diag_sec, tv, diag_alpaca) + ([
             # Va antes que el aviso general de cobertura porque es mas grave:
             # con el nucleo a medias, el resultado no es comparable ni con la
             # corrida de ayer ni con TradingView.
