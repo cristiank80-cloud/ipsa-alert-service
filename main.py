@@ -561,6 +561,26 @@ TICKERS_USA = [
     "VCEL",
 
     # -----------------------------------------------------------------------
+    # LOS ETF DEL REPORTE QUE NO ESTABAN (17-dic-2026, a pedido)
+    # -----------------------------------------------------------------------
+    # Vienen en la cartera de ETF del reporte de Inversapiens desde el 18-nov
+    # (DBEU desde diciembre) y no tenian precio en la app, asi que no se
+    # podian esperar en "A seguir": el servidor no acepta ETF en la
+    # watchlist personal (universo_mercado.py excluye los ETF).
+    #   IAK  -- iShares U.S. Insurance: aseguradoras de EE.UU. (vida, danos).
+    #   FSTA -- Fidelity MSCI Consumer Staples: consumo basico de EE.UU. de
+    #           todo tamano (XLP solo trae las del S&P 500).
+    #   VSDA -- VictoryShares Dividend Accelerator: 75 empresas con mas
+    #           probabilidad de seguir subiendo su dividendo.
+    #   SELV -- SEI Enhanced Low Volatility U.S. Large Cap: grandes de EE.UU.
+    #           con menos volatilidad que el mercado (gestion activa).
+    #   DBEU -- Xtrackers MSCI Europe Hedged Equity: Europa desarrollada con
+    #           la moneda cubierta contra el dolar.
+    # Son ETF: ADEMAS van a ETFS_NO_ANALIZAR y a ETFS_OTROS mas abajo.
+    # La grilla pasa de 234 a 239.
+    "IAK", "FSTA", "VSDA", "SELV", "DBEU",
+
+    # -----------------------------------------------------------------------
     # LOS ETF DE SECTOR E INDUSTRIA (27-ago-2026)
     # -----------------------------------------------------------------------
     # Son los mismos 23 que Explorar mide en el paso 1 -- ITA e IYT ya
@@ -753,6 +773,7 @@ ETFS_NO_ANALIZAR = (
     + ["GLD", "SLV", "DBC", "TLT", "VIG", "MTUM", "QUAL", "USMV"]
     + ["EWJ"]                                             # pais: Japon (8-oct-2026)
     + ["XMHQ"]                                            # factor calidad, empresas medianas (5-nov-2026)
+    + ["IAK", "FSTA", "VSDA", "SELV", "DBEU"]              # los del reporte que faltaban (17-dic-2026)
     # Los 23 del paso 1 de Explorar (incluye ITA y IYT, que antes estaban
     # escritos a mano aca). Se leen de la lista de arriba a proposito: asi
     # agregar un sector nuevo NO obliga a acordarse de excluirlo tambien.
@@ -811,6 +832,12 @@ ETFS_OTROS = [
     ("Factor calidad",               "QUAL"),
     ("Factor calidad mid cap",       "XMHQ"),
     ("Factor mínima volatilidad",    "USMV"),
+    # Los del reporte que faltaban (17-dic-2026).
+    ("Seguros EE.UU.",               "IAK"),
+    ("Consumo básico (todo tamaño)", "FSTA"),
+    ("Dividendo acelerado",          "VSDA"),
+    ("Baja volatilidad (activo)",    "SELV"),
+    ("Europa (moneda cubierta)",     "DBEU"),
 ]
 
 ETFS_USA = sorted(t for t in ETFS_NO_ANALIZAR if t in TICKERS_USA)
