@@ -57,6 +57,12 @@ Por eso hay una COLA con un solo hilo: la app pide, recibe lo que ya este
 calculado y la lista de pendientes, y vuelve a preguntar. Cache de 7 dias
 en memoria y en disco (los estados financieros cambian una vez por
 trimestre); un fallo se recuerda 6 horas.
+
+TAMBIEN ES EL RESPALDO DE EXPLORAR (17-dic-2026)
+================================================
+Cuando el screener de TradingView no responde, Explorar saca de aca la
+capitalizacion, el crecimiento TTM y el sector de las acciones que pasaron
+la tendencia. Ver basicos_lote(), al final del archivo.
 """
 from collections import deque
 from datetime import datetime, date, timedelta, timezone
@@ -793,4 +799,411 @@ def pedir(tickers, primero=False):
 
 def diagnostico():
     return dict(_diag, secIdentificado=bool(SEC_USER_AGENT), enCache=len(_cache),
-                pendientes=sorted(_en_cola))
+                pendientes=sorted(_en_cola), basicosEnCache=len(_basicos_cache))
+
+
+# ---------------------------------------------------------------------------
+# RESPALDO DE TRADINGVIEW EN EXPLORAR (17-dic-2026)
+# ---------------------------------------------------------------------------
+# El 17-dic-2026 el screener de TradingView le respondio 403 a Render y Yahoo
+# seguia negando el crumb (429): el embudo llego al filtro de capitalizacion
+# con 47 acciones y ninguna traia el dato, asi que se corto ahi y dio "0
+# candidatas" que no querian decir nada. Cristian pidio usar la SEC como
+# respaldo de TradingView.
+#
+# QUE SALE DE LA SEC, POR ACCION (~4 peticiones chicas, ~1 s)
+#   * Crecimiento del BPA diluido y de las ventas, TTM contra los 12 meses
+#     anteriores: la MISMA medida que filtra TradingView. Ocho trimestres (el
+#     que el 10-Q no trae suelto se deriva de los acumulados, igual que en la
+#     ficha). La que solo reporta años fiscales (20-F) se compara año contra
+#     año y queda marcada "anual".
+#   * Capitalizacion = acciones en circulacion de la portada del ultimo
+#     10-Q/10-K × el precio de la corrida. Las empresas con varias clases
+#     (Alphabet A/B/C) informan una cifra por clase: se suman.
+#   * Sector e industria desde el codigo SIC de la empresa en EDGAR.
+#
+# LO QUE NO SE INVENTA
+#   * Base <= 0 (un año atras perdia plata): crecimiento en blanco, igual que
+#     en TradingView.
+#   * ADR (reporta con 20-F): la SEC no dice cuantas acciones representa cada
+#     ADR (TSMC: 5), asi que la capitalizacion queda en blanco y la intenta
+#     Nasdaq. Lo mismo si el BPA es de otra clase de accion que la que cotiza
+#     (Berkshire: BPA por accion A, precio de la B): se nota porque el P/E da
+#     menos de 1.
+#   * Codigos SIC "cajon de sastre" (7389 servicios NEC, 6770 SPAC...): sin
+#     industria, para que Explorar no junte como "misma industria" a empresas
+#     que no se parecen en nada.
+#
+# PRECIO Y MEDIAS NO: la SEC no tiene cotizaciones. Sin TradingView siguen
+# saliendo de Yahoo (un historial por accion, con tope de tiempo).
+#
+# CORRE SECUENCIAL, con la misma pausa de 0,2 s entre peticiones que la ficha
+# (las dos comparten _sec_get: juntas nunca pasan de 5 por segundo; la SEC
+# permite 10). Cache de 3 dias por accion: la segunda corrida del dia no le
+# pide nada a la SEC, y la que se corto por tiempo sigue donde quedo.
+_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
+TTL_BASICOS = 3 * 86400
+TTL_PERFIL_SEC = 30 * 86400
+_SIN_PEDIR = "sin pedir"
+_basicos_lock = threading.Lock()
+_basicos_cache = {}      # ticker -> {"d": {...} | None, "motivo": str, "ts": epoch}
+_perfil_cache = {}       # cik -> {"p": {...}, "ts": epoch}
+
+# Codigos SIC que son un cajon de sastre. Dos empresas con el mismo no se
+# parecen en nada (Visa y una consultora comparten el 7389).
+SIC_CAJON = {"3990", "5090", "5190", "6199", "6770", "7380", "7389", "8900", "9995", "9999"}
+
+# Codigo SIC -> sector con los nombres de Yahoo, que son los que la app sabe
+# cruzar con los ETF de sector (igual que hace fuente_tradingview con los de
+# FactSet). Gana el PRIMER rango que calza, por eso los especificos van antes
+# que los generales. Es una aproximacion: el SIC es de 1987 y no separa
+# "Comunicaciones" como GICS (Alphabet y Meta caen en 7370, Technology, igual
+# que en TradingView).
+_SIC_SECTOR = [
+    (1311, 1389, "Energy"), (1220, 1241, "Energy"),            # petroleo, gas, carbon
+    (1000, 1499, "Basic Materials"),                            # mineria
+    (1531, 1531, "Consumer Cyclical"),                          # constructoras de viviendas
+    (1500, 1799, "Industrials"),
+    (2833, 2836, "Healthcare"),                                 # farmaceuticas, biologicos
+    (2840, 2844, "Consumer Defensive"),                         # jabones, cosmeticos
+    (2911, 2999, "Energy"),                                     # refinacion
+    (2000, 2199, "Consumer Defensive"),                         # alimentos, bebidas, tabaco
+    (2200, 2399, "Consumer Cyclical"),                          # textiles, vestuario
+    (2500, 2599, "Consumer Cyclical"),                          # muebles
+    (2700, 2799, "Communication Services"),                     # editoriales
+    (2400, 2899, "Basic Materials"),                            # madera, papel, quimicos
+    (3000, 3199, "Consumer Cyclical"),                          # neumaticos, calzado
+    (3200, 3399, "Basic Materials"),                            # cemento, vidrio, acero
+    (3570, 3579, "Technology"),                                 # computadores
+    (3630, 3639, "Consumer Cyclical"),                          # electrodomesticos
+    (3651, 3652, "Technology"), (3660, 3679, "Technology"),     # telecom, semiconductores
+    (3695, 3695, "Technology"),
+    (3711, 3711, "Consumer Cyclical"), (3714, 3714, "Consumer Cyclical"),
+    (3716, 3716, "Consumer Cyclical"), (3751, 3751, "Consumer Cyclical"),
+    (3812, 3812, "Industrials"),                                # defensa, navegacion
+    (3840, 3851, "Healthcare"),                                 # instrumental medico
+    (3800, 3899, "Technology"),                                 # instrumentos de medicion
+    (3400, 3799, "Industrials"),
+    (3900, 3989, "Consumer Cyclical"), (3991, 3999, "Consumer Cyclical"),
+    (4610, 4619, "Energy"), (4922, 4923, "Energy"),             # oleoductos, gasoductos
+    (4700, 4729, "Consumer Cyclical"),                          # viajes (Booking, Expedia)
+    (4000, 4799, "Industrials"),                                # transporte
+    (4800, 4899, "Communication Services"),
+    (4950, 4959, "Industrials"),                                # residuos
+    (4900, 4999, "Utilities"),
+    (5045, 5045, "Technology"), (5065, 5065, "Technology"),
+    (5047, 5047, "Healthcare"), (5122, 5122, "Healthcare"),
+    (5013, 5013, "Consumer Cyclical"),
+    (5140, 5149, "Consumer Defensive"), (5180, 5182, "Consumer Defensive"),
+    (5171, 5172, "Energy"),
+    (5050, 5052, "Basic Materials"),
+    (5000, 5089, "Industrials"), (5091, 5189, "Industrials"), (5191, 5199, "Industrials"),
+    (5331, 5331, "Consumer Defensive"), (5399, 5399, "Consumer Defensive"),
+    (5400, 5499, "Consumer Defensive"),                         # supermercados
+    (5912, 5912, "Healthcare"),                                 # farmacias
+    (5200, 5999, "Consumer Cyclical"),
+    (6500, 6599, "Real Estate"), (6798, 6798, "Real Estate"),   # inmobiliarias, REIT
+    (6792, 6792, "Energy"),
+    (6199, 6199, "Financial Services"), (6770, 6770, "Financial Services"),
+    (6000, 6799, "Financial Services"),
+    (7370, 7379, "Technology"),
+    (7310, 7319, "Communication Services"),                     # publicidad
+    (7800, 7899, "Communication Services"),                     # cine, streaming
+    (7300, 7379, "Industrials"), (7381, 7388, "Industrials"), (7390, 7399, "Industrials"),
+    (7000, 7299, "Consumer Cyclical"),                          # hoteles, servicios personales
+    (7500, 7599, "Consumer Cyclical"),
+    (7900, 7999, "Consumer Cyclical"),                          # entretencion, casinos
+    (8000, 8099, "Healthcare"), (8731, 8731, "Healthcare"),     # salud, investigacion clinica
+    (8200, 8299, "Consumer Defensive"),                         # educacion
+    (7600, 8899, "Industrials"), (8901, 8999, "Industrials"),
+    (100, 999, "Consumer Defensive"),                           # agricultura
+]
+
+
+def sector_de_sic(sic):
+    """Sector (nombres de Yahoo) para un codigo SIC. None si no se sabe o si
+    el codigo es un cajon de sastre sin sector claro (7389, 3990...)."""
+    try:
+        n = int(str(sic).strip())
+    except (TypeError, ValueError):
+        return None
+    for desde, hasta, sector in _SIC_SECTOR:
+        if desde <= n <= hasta:
+            return sector
+    return None
+
+
+def industria_de_sic(sic, descripcion):
+    """La descripcion del SIC en EDGAR ("Semiconductors & Related Devices"),
+    salvo los cajones de sastre."""
+    s = str(sic or "").strip()
+    if not s or s in SIC_CAJON:
+        return None
+    return (descripcion or "").strip() or None
+
+
+def crec_12m(hechos):
+    """Crecimiento de los ultimos 12 meses contra los 12 anteriores, en %.
+    Devuelve (pct, como, hasta, motivo): como = "ttm" (8 trimestres seguidos,
+    el ultimo de hace menos de 200 dias) o "anual" (ultimo año fiscal contra
+    el anterior, cuando no hay trimestres: 20-F). pct = None si no se puede o
+    si la base es <= 0 (no hay % sobre una perdida)."""
+    if not hechos:
+        return None, None, None, "sin datos"
+    q = trimestres(hechos)
+    if len(q) >= 8:
+        u = q[-8:]
+        seguidos = all(80 <= (_d(b[0]) - _d(a[0])).days <= 100 for a, b in zip(u, u[1:]))
+        if seguidos and (_hoy() - _d(u[-1][0])).days <= 200:
+            actual = sum(v for _, v in u[4:])
+            antes = sum(v for _, v in u[:4])
+            if antes <= 0:
+                return None, "ttm", u[-1][0], "base ≤ 0"
+            return round((actual / antes - 1) * 100, 1), "ttm", u[-1][0], "ok"
+    a = anuales(hechos)
+    if len(a) >= 2 and (_hoy() - _d(a[-1][0])).days <= 550 \
+            and 350 <= (_d(a[-1][0]) - _d(a[-2][0])).days <= 380:
+        actual, antes = a[-1][1], a[-2][1]
+        if antes <= 0:
+            return None, "anual", a[-1][0], "base ≤ 0"
+        return round((actual / antes - 1) * 100, 1), "anual", a[-1][0], "ok"
+    return None, None, None, "sin 8 trimestres seguidos ni 2 años al día"
+
+
+def _acciones_de(js, instante=True):
+    """(acciones, fecha, formulario) del dato mas nuevo de acciones en
+    circulacion, o None. instante=True: portada (dei), con una cifra por
+    clase si la empresa tiene varias -- se suman, salvo que una de ellas sea
+    el total de las otras. instante=False: promedio diluido del ultimo
+    periodo (trae duracion; se toma el mas corto)."""
+    unidades = (js or {}).get("units") or {}
+    hs = [h for h in (unidades.get("shares") or [])
+          if h.get("form") in FORMULARIOS and isinstance(h.get("val"), (int, float))
+          and h["val"] > 0 and h.get("end")]
+    if not instante:
+        hs = [h for h in hs if h.get("start")]
+    if not hs:
+        return None
+    fin = max(h["end"] for h in hs)
+    del_fin = [h for h in hs if h["end"] == fin]
+    ultima = max(del_fin, key=lambda h: h.get("filed") or "")
+    misma = [h for h in del_fin if h.get("accn") == ultima.get("accn")]
+    if not instante:
+        h = min(misma, key=_dias)
+        return h["val"], fin, h.get("form")
+    valores = sorted({h["val"] for h in misma}, reverse=True)
+    if len(valores) == 1 or abs(valores[0] - sum(valores[1:])) <= 0.005 * valores[0]:
+        total = valores[0]
+    else:
+        total = sum(valores)
+    return total, fin, ultima.get("form")
+
+
+def _acciones(pedir):
+    """(acciones, fecha, fuente, motivo_si_no_hay)."""
+    r, fuente = _acciones_de(pedir("dei", "EntityCommonStockSharesOutstanding")), "portada"
+    if not r:
+        r = _acciones_de(pedir("us-gaap", "WeightedAverageNumberOfDilutedSharesOutstanding"), instante=False)
+        fuente = "promedio diluido"
+    if not r:
+        return None, None, None, "la SEC no trae acciones en circulación"
+    val, fin, form = r
+    if (_hoy() - _d(fin)).days > 400:
+        return None, fin, fuente, f"acciones en circulación viejas (al {fin})"
+    if str(form or "").startswith("20-F"):
+        return None, fin, fuente, "ADR (20-F): la SEC no dice cuántas acciones representa cada ADR"
+    return val, fin, fuente, None
+
+
+def perfil_sec(cik, get=None):
+    """{sic, sicDescripcion, nombre} de la empresa en EDGAR. Cache 30 dias."""
+    c = _perfil_cache.get(cik)
+    if c and time.time() - c["ts"] <= TTL_PERFIL_SEC:
+        return c["p"]
+    js = (get or _sec_get)(_SUBMISSIONS_URL.format(cik=cik)) or {}
+    p = {"sic": str(js.get("sic") or "").strip() or None,
+         "sicDescripcion": str(js.get("sicDescription") or "").strip() or None,
+         "nombre": str(js.get("name") or "").strip() or None}
+    if js:
+        # Una respuesta vacia (un 500 pasajero) no se recuerda 30 dias.
+        _perfil_cache[cik] = {"p": p, "ts": time.time()}
+    return p
+
+
+def _basicos_crudos(ticker, cuenta):
+    """Lo que no depende del precio, desde la SEC. (crudo|None, motivo).
+    Lanza SinSec si la SEC no se puede usar (sin identificacion, 403, 429)."""
+    cik = cik_de(ticker)
+    if not cik:
+        return None, "no está en la SEC"
+
+    def get(url):
+        cuenta[0] += 1
+        return _sec_get(url)
+
+    def pedir(tax, tag):
+        return get(_CONCEPTO_URL.format(cik=cik, tax=tax, tag=tag))
+
+    # El BPA decide la taxonomia (us-gaap o ifrs-full) de las ventas: cada
+    # etiqueta de la otra que se pide es una peticion perdida.
+    bpa, usadas = concepto(cik, "bpa", pedir)
+    tax = usadas[0].split(":")[0] if usadas else None
+    ventas, _ = concepto(cik, "ventas", pedir, tax)
+    gb, gv = crec_12m(bpa), crec_12m(ventas)
+    ultimo = max(bpa + ventas, key=lambda h: (h["end"], h.get("filed") or ""), default=None)
+    formulario = (ultimo or {}).get("form") or None
+    if str(formulario or "").startswith("20-F"):
+        # Ni se piden las acciones: la capitalizacion de un ADR no sale de aca.
+        acc = (None, None, None, "ADR (20-F): la SEC no dice cuántas acciones representa cada ADR")
+    else:
+        acc = _acciones(pedir)
+    perfil = perfil_sec(cik, get)
+    if not bpa and not ventas and acc[0] is None and not perfil.get("sic"):
+        return None, "la SEC no tiene estados en XBRL de esta empresa"
+    eps = ttm(bpa) if bpa else None
+    return {
+        "cik": cik, "formulario": formulario, "taxonomia": tax,
+        "crecBpa": gb[0], "crecBpaComo": gb[1], "crecBpaHasta": gb[2], "crecBpaMotivo": gb[3],
+        "crecVentas": gv[0], "crecVentasComo": gv[1], "crecVentasHasta": gv[2], "crecVentasMotivo": gv[3],
+        "bpaTTM": eps[0] if eps else None,
+        "acciones": acc[0], "accionesFecha": acc[1], "accionesFuente": acc[2], "accionesMotivo": acc[3],
+        "sic": perfil.get("sic"), "sicDescripcion": perfil.get("sicDescripcion"),
+        "nombre": perfil.get("nombre"),
+    }, "ok"
+
+
+def _codigo_cap(motivo):
+    """Motivo corto de una capitalizacion en blanco, para el recuento."""
+    m = motivo or ""
+    for clave, codigo in (("ADR", "ADR"), ("otra clase", "BPA de otra clase de acción"),
+                          ("viejas", "acciones en circulación viejas"),
+                          ("no trae acciones", "falta de acciones en circulación"),
+                          ("fuera de rango", "valor fuera de rango"), ("sin precio", "falta de precio")):
+        if clave in m:
+            return codigo
+    return m[:40] or "?"
+
+
+def _armar_basicos(c, precio):
+    """El formato de `fund` de explorar.py, con la capitalizacion al precio de
+    esta corrida."""
+    cap, cap_motivo = None, c.get("accionesMotivo")
+    acc, bpa = c.get("acciones"), c.get("bpaTTM")
+    if acc and not (isinstance(precio, (int, float)) and precio > 0):
+        cap_motivo = "sin precio"
+    elif acc:
+        if isinstance(bpa, (int, float)) and bpa > 0 and precio / bpa < 1:
+            cap_motivo = "el BPA de la SEC es de otra clase de acción que la que cotiza (P/E < 1)"
+        elif not 0.05e9 <= acc * precio <= 8e12:
+            cap_motivo = f"capitalización fuera de rango ({acc * precio / 1e9:,.1f} B)"
+        else:
+            cap = round(acc * precio / 1e9, 2)
+    comos = {c.get("crecBpaComo") if c.get("crecBpa") is not None else None,
+             c.get("crecVentasComo") if c.get("crecVentas") is not None else None} - {None}
+    sector = sector_de_sic(c.get("sic"))
+    industria = industria_de_sic(c.get("sic"), c.get("sicDescripcion"))
+    return {
+        "capB": cap, "capFuente": "sec" if cap is not None else None, "capMotivo": None if cap is not None else cap_motivo,
+        "crecBpa": c.get("crecBpa"), "crecVentas": c.get("crecVentas"),
+        "crecFuente": ("anual" if "anual" in comos else "ttm") if comos else None,
+        "sector": sector, "industria": industria,
+        "fuenteSector": "sec" if (sector or industria) else None,
+        "sic": c.get("sic"),
+        "nombre": c.get("nombre"),
+    }
+
+
+def basicos(ticker, precio=None, solo_cache=False, cuenta=None):
+    """(datos|None, motivo, desde_cache). Con solo_cache=True no se le pide
+    nada a la SEC: si no esta en cache devuelve (None, _SIN_PEDIR, False)."""
+    cuenta = cuenta if cuenta is not None else [0]
+    with _basicos_lock:
+        c = _basicos_cache.get(ticker)
+    if c and time.time() - c["ts"] <= (TTL_BASICOS if c["d"] else TTL_FALLO):
+        crudo, motivo, de_cache = c["d"], c["motivo"], True
+    elif solo_cache:
+        return None, _SIN_PEDIR, False
+    else:
+        crudo, motivo = _basicos_crudos(ticker, cuenta)
+        with _basicos_lock:
+            _basicos_cache[ticker] = {"d": crudo, "motivo": motivo, "ts": time.time()}
+        de_cache = False
+    if not crudo:
+        return None, motivo, de_cache
+    return _armar_basicos(crudo, precio), motivo, de_cache
+
+
+def basicos_lote(tickers, precios=None, tope_seg=180, avance=None):
+    """
+    ({ticker: datos}, diagnostico) para Explorar.
+
+    Secuencial y en el orden en que llegan (explorar las manda de la mas
+    liquida a la menos). Con tope de tiempo: pasado el tope, solo se usa lo
+    que ya este en cache, y el resto queda "sin pedir" para Yahoo/Nasdaq y
+    para la proxima corrida. Un 403/429 de la SEC (o tres errores de red
+    seguidos) corta las peticiones de inmediato: insistir puede terminar en
+    un bloqueo de la IP.
+    """
+    t0 = time.time()
+    precios = precios or {}
+    cuenta = [0]
+    datos = {}
+    d = {"ok": True, "motivo": "ok", "pedidas": len(tickers), "conDatos": 0, "desdeCache": 0,
+         "sinSec": 0, "sinPedir": 0, "errores": 0, "conCapitalizacion": 0, "conCrecBpa": 0,
+         "conCrecVentas": 0, "anuales": 0, "conSector": 0, "conIndustria": 0,
+         "capEnBlanco": {}, "noEstan": [], "topeSeg": tope_seg}
+    if not SEC_USER_AGENT:
+        d.update(ok=False, motivo="falta la variable SEC_USER_AGENT en Render", sinPedir=len(tickers),
+                 segundos=0.0, peticiones=0)
+        return datos, d
+    parar, seguidos = None, 0
+    for i, t in enumerate(tickers):
+        solo_cache = parar is not None or (time.time() - t0) > tope_seg
+        try:
+            r, motivo, de_cache = basicos(t, precios.get(t), solo_cache, cuenta)
+            seguidos = 0
+        except SinSec as e:
+            parar = parar or f"la SEC no se pudo usar: {e}"
+            r, motivo, de_cache = None, _SIN_PEDIR, False
+        except Exception as e:
+            d["errores"] += 1
+            seguidos += 1
+            if seguidos >= 3 and not parar:
+                parar = f"la SEC no responde ({type(e).__name__}: {str(e)[:80]})"
+            r, motivo, de_cache = None, _SIN_PEDIR, False
+        if avance:
+            try:
+                avance(i + 1, len(tickers))
+            except Exception:
+                pass
+        if de_cache:
+            d["desdeCache"] += 1
+        if r is None:
+            if motivo == _SIN_PEDIR:
+                d["sinPedir"] += 1
+            else:
+                d["sinSec"] += 1
+                if len(d["noEstan"]) < 15:
+                    d["noEstan"].append(t)
+            continue
+        datos[t] = r
+        d["conDatos"] += 1
+        d["conCapitalizacion"] += r["capB"] is not None
+        d["conCrecBpa"] += r["crecBpa"] is not None
+        d["conCrecVentas"] += r["crecVentas"] is not None
+        d["anuales"] += r["crecFuente"] == "anual"
+        d["conSector"] += bool(r["sector"])
+        d["conIndustria"] += bool(r["industria"])
+        if r["capB"] is None:
+            m = _codigo_cap(r.get("capMotivo"))
+            d["capEnBlanco"][m] = d["capEnBlanco"].get(m, 0) + 1
+    d["segundos"] = round(time.time() - t0, 1)
+    d["peticiones"] = cuenta[0]
+    if parar:
+        d.update(ok=False, motivo=parar)
+    elif d["sinPedir"]:
+        d["motivo"] = (f"tope de {tope_seg} s: {d['sinPedir']} quedaron sin pedir "
+                       f"(la próxima corrida sigue desde ahí)")
+    print(f"[sec] Explorar: {d['conDatos']} de {len(tickers)} con datos "
+          f"({d['desdeCache']} de caché, {d['peticiones']} peticiones, {d['segundos']} s) · {d['motivo']}")
+    return datos, d

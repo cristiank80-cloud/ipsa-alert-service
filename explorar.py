@@ -72,6 +72,7 @@ import requests
 
 import data_source
 import fuente_tradingview
+import fundamentales_sec
 import indicador_fuerza_fase
 
 
@@ -226,6 +227,13 @@ USAR_LOTE = __import__("os").environ.get("EXPLORAR_USAR_LOTE", "1") != "0"
 # fuente_tradingview.py). Se apaga con EXPLORAR_USAR_TRADINGVIEW=0 en Render:
 # la app vuelve entera al camino de Yahoo + Nasdaq.
 USAR_TRADINGVIEW = __import__("os").environ.get("EXPLORAR_USAR_TRADINGVIEW", "1") != "0"
+# La SEC como respaldo de TradingView para capitalizacion, crecimiento y
+# sector (17-dic-2026, ver fundamentales_sec.basicos_lote). Se apaga con
+# EXPLORAR_USAR_SEC=0 en Render: todo vuelve a Yahoo + Nasdaq como antes.
+# EXPLORAR_TOPE_SEC_SEG es el tiempo maximo que una corrida le dedica; lo que
+# no alcance queda en cache 3 dias y la proxima corrida sigue desde ahi.
+USAR_SEC = __import__("os").environ.get("EXPLORAR_USAR_SEC", "1") != "0"
+TOPE_SEC_SEG = int(__import__("os").environ.get("EXPLORAR_TOPE_SEC_SEG", 180))
 TAM_LOTE = int(__import__("os").environ.get("EXPLORAR_TAM_LOTE", 40))
 
 # Cuantas acciones se verifican comparando el numero del lote contra el
@@ -725,6 +733,114 @@ def fundamentales(tickers):
               f"Lote: {motivos_lote} · Ficha: {motivos_qs} · "
               f"Crumb: {data_source.estado_crumb()}")
     return datos, diagnostico
+
+
+# ---------------------------------------------------------------------------
+# La SEC como respaldo de TradingView (17-dic-2026)
+# ---------------------------------------------------------------------------
+# El 17-dic-2026 TradingView le respondio 403 a Render y Yahoo seguia negando
+# el crumb: de 47 acciones que llegaron al filtro de capitalizacion, ninguna
+# traia el dato y el embudo se corto ahi ("0 candidatas" que no querian decir
+# nada). La SEC es oficial, gratis y no pide crumb, y da el crecimiento TTM
+# que usa TradingView. Lo que NO da es el precio: ese sigue siendo de Yahoo.
+def _fusionar_fund(dest, d, t):
+    """Copia a `dest` (lo que `fund` ya sabe de una accion) lo que `d` trae y
+    a `dest` le falta. NUNCA pisa un dato que ya estaba: TradingView manda
+    sobre la SEC, y la SEC sobre Yahoo. Devuelve los campos que lleno."""
+    def num(v):
+        return isinstance(v, (int, float))
+    llenos = []
+    if not num(dest.get("capB")) and num(d.get("capB")):
+        dest["capB"], dest["capFuente"] = d["capB"], d.get("capFuente")
+        llenos.append("capB")
+    for k in ("crecBpa", "crecVentas"):
+        if not num(dest.get(k)) and num(d.get(k)):
+            dest[k] = d[k]
+            llenos.append(k)
+    if "crecBpa" in llenos or "crecVentas" in llenos:
+        antes, ahora = dest.get("crecFuente"), d.get("crecFuente")
+        # Si una de las dos cifras es de años fiscales, la accion lo dice.
+        dest["crecFuente"] = "anual" if "anual" in (antes, ahora) else (antes or ahora)
+    if not dest.get("industria") and d.get("industria"):
+        dest["industria"] = d["industria"]
+        dest["sector"] = d.get("sector") or dest.get("sector")
+        dest["fuenteSector"] = d.get("fuenteSector")
+        llenos.append("industria")
+    elif not dest.get("sector") and d.get("sector"):
+        dest["sector"] = d["sector"]
+        dest["fuenteSector"] = dest.get("fuenteSector") or d.get("fuenteSector")
+        llenos.append("sector")
+    if (not dest.get("nombre") or dest.get("nombre") == t) and d.get("nombre"):
+        dest["nombre"] = d["nombre"]
+    return llenos
+
+
+def _respaldo_sec(tickers, metricas, fund, metodo):
+    """
+    Paso 2b' · capitalizacion, crecimiento y sector desde la SEC para
+    `tickers`, rellenando `fund` en el lugar. Devuelve (con_datos, diag): las
+    que la SEC respondio y su diagnostico (None si esta apagada con
+    EXPLORAR_USAR_SEC=0).
+
+    Van de la mas liquida a la menos (por monto en el metodo 2): si el tope
+    de tiempo corta, lo que queda afuera son las que menos se iban a mirar --
+    el mismo criterio que el resto del modulo.
+    """
+    if not USAR_SEC or not tickers:
+        return set(), None
+    campo = "montoM" if metodo == "2" else "volM"
+    orden = sorted(tickers, key=lambda t: -((metricas.get(t) or {}).get(campo) or 0))
+    precios = {t: (metricas.get(t) or {}).get("precio") for t in orden}
+
+    def avance(n, total):
+        if n == 1 or n % 5 == 0 or n == total:
+            _set(f"Fundamentales en la SEC: {n} de {total}…", 62 + int(7 * n / max(1, total)))
+
+    try:
+        datos, diag = fundamentales_sec.basicos_lote(orden, precios, TOPE_SEC_SEG, avance)
+    except Exception as e:
+        print(f"[explorar] El respaldo de la SEC fallo entero: {type(e).__name__}: {e}")
+        return set(), {"ok": False, "motivo": f"{type(e).__name__}: {e}", "pedidas": len(orden)}
+    for t, d in datos.items():
+        _fusionar_fund(fund.setdefault(t, {}), d, t)
+    return set(datos), diag
+
+
+def _notas_fuentes(diag_tv, diag_sec, tv):
+    """Las notas que dicen de donde salieron los fundamentales cuando
+    TradingView no estuvo, y como le fue a la SEC."""
+    notas = []
+    s = diag_sec or {}
+    if USAR_TRADINGVIEW and not tv:
+        motivo = (diag_tv or {}).get("motivo") or "sin respuesta"
+        notas.append(
+            f"TradingView no respondió ({motivo}). Precio, medias y volumen salieron de "
+            f"Yahoo, un historial por acción (más lento y con tope de tiempo); "
+            + ("capitalización, crecimiento y sector, de la SEC (los estados 10-K y 10-Q "
+               "que cada empresa entrega al regulador), y lo que faltó, de Yahoo y Nasdaq."
+               if s.get("conDatos") else
+               "los fundamentales, de lo que alcanzaron a dar Yahoo y Nasdaq."))
+    if s.get("pedidas"):
+        txt = (f"SEC: {s.get('conDatos', 0)} de {s['pedidas']} con datos "
+               f"({s.get('desdeCache', 0)} de la caché) · capitalización en "
+               f"{s.get('conCapitalizacion', 0)}, crecimiento del BPA en {s.get('conCrecBpa', 0)} "
+               f"y de las ventas en {s.get('conCrecVentas', 0)}")
+        if s.get("anuales"):
+            txt += f" ({s['anuales']} con años fiscales: no reportan trimestres a la SEC)"
+        txt += "."
+        if s.get("capEnBlanco"):
+            txt += (" Sin capitalización de la SEC: "
+                    + ", ".join(f"{n} por {m}" for m, n in s["capEnBlanco"].items())
+                    + " (la intentaron Yahoo y Nasdaq).")
+        if s.get("ok") is False:
+            txt += f" Se cortó: {s.get('motivo')}."
+        elif s.get("sinPedir"):
+            txt += (f" {s['sinPedir']} no alcanzaron a pedirse (tope de "
+                    f"{max(1, round((s.get('topeSeg') or TOPE_SEC_SEG) / 60))} min): quedaron para "
+                    f"Yahoo y Nasdaq, y la próxima corrida las pide a la SEC (lo ya bajado "
+                    f"queda 3 días en caché).")
+        notas.append(txt)
+    return notas
 
 
 # ---------------------------------------------------------------------------
@@ -1295,12 +1411,21 @@ def _analizar(universo, serie_5y, indice_5y, umbrales, nucleo=None, rotacion=Non
     # sobre el que la app puede mover los umbrales de capitalizacion y
     # crecimiento sin volver a correr nada.
     vivos_tendencia = dict(vivos)
+    # ORDEN DE LAS FUENTES (17-dic-2026): TradingView -> SEC -> Yahoo/Nasdaq.
+    # Cada una solo rellena lo que la anterior dejo en blanco; ninguna pisa un
+    # dato que ya estaba (ver _fusionar_fund).
+    #   * Con TradingView arriba, a la SEC van solo las que TradingView no
+    #     trajo o trajo sin capitalizacion. (Crecimiento en blanco en
+    #     TradingView casi siempre es "base negativa": la SEC y Yahoo darian
+    #     lo mismo, asi que no se gasta una peticion en eso.)
+    #   * Sin TradingView, a la SEC van TODAS las que pasaron la tendencia: es
+    #     la unica fuente que hoy da el crecimiento TTM sin pedir crumb.
+    #   * A Yahoo/Nasdaq va lo que la SEC no resolvio: las que no estan en la
+    #     SEC o no alcanzaron a pedirse, y las que quedaron sin capitalizacion
+    #     (ADR, BPA de otra clase de accion). Un crecimiento en blanco de la
+    #     SEC es "base <= 0", y Yahoo daria lo mismo.
+    fund, diag_sec = {}, None
     if tv:
-        # Lo que TradingView ya trajo no se vuelve a pedir. Solo van a Yahoo /
-        # Nasdaq las que TradingView no tiene o que vinieron sin capitalizacion.
-        # (Crecimiento en blanco en TradingView casi siempre es "base negativa":
-        # Yahoo daria lo mismo, asi que no se gasta una peticion en eso.)
-        fund = {}
         for t in vivos:
             f = tv.get(t)
             if not f:
@@ -1310,30 +1435,41 @@ def _analizar(universo, serie_5y, indice_5y, umbrales, nucleo=None, rotacion=Non
                        "industria": f["industria"], "nombre": f["nombre"],
                        "crecFuente": "ttm" if (f["crecBpa"] is not None or f["crecVentas"] is not None) else None,
                        "capFuente": "tradingview", "fuenteSector": "tradingview"}
-        faltan_f = sorted(t for t in vivos if t not in fund or fund[t].get("capB") is None)
-        if faltan_f:
-            _set(f"Fundamentales de {len(faltan_f)} que TradingView no trajo…", 62)
-            extra_f, diag_fund = fundamentales(faltan_f)
-            for t, d in extra_f.items():
-                dest = fund.setdefault(t, {})
-                for k, v in d.items():
-                    if dest.get(k) is None and v is not None:
-                        dest[k] = v
-        else:
-            diag_fund = {"motivosFicha": {}, "motivosLote": [], "motivosTTM": {},
-                         "crumb": data_source.estado_crumb()}
-        diag_fund = dict(diag_fund)
-        diag_fund.update({
-            "pedidos": len(vivos),
-            "conCapitalizacion": sum(1 for d in fund.values() if isinstance(d.get("capB"), (int, float))),
-            "conCrecimiento": sum(1 for d in fund.values() if isinstance(d.get("crecBpa"), (int, float))),
-            "conCrecimientoTTM": sum(1 for d in fund.values() if d.get("crecFuente") == "ttm"),
-            "pedidasAYahoo": len(faltan_f),
-        })
+        a_sec = sorted(t for t in vivos if t not in fund or fund[t].get("capB") is None)
     else:
-        fund, diag_fund = fundamentales(sorted(vivos.keys()))
+        a_sec = sorted(vivos)
+    con_sec = set()
+    if a_sec:
+        _set((f"Fundamentales de {len(a_sec)} que TradingView no trajo, en la SEC…" if tv
+              else f"TradingView no respondió: fundamentales de {len(a_sec)} en la SEC…"), 62)
+        con_sec, diag_sec = _respaldo_sec(a_sec, vivos, fund, metodo)
+    faltan_y = sorted(t for t in a_sec
+                      if t not in con_sec or not isinstance((fund.get(t) or {}).get("capB"), (int, float)))
+    if faltan_y:
+        _set(f"Fundamentales de {len(faltan_y)} en Yahoo y Nasdaq…", 70)
+        extra_f, diag_fund = fundamentales(faltan_y)
+        for t, d in extra_f.items():
+            dest = fund.setdefault(t, {})
+            for k, v in d.items():
+                if dest.get(k) is None and v is not None:
+                    dest[k] = v
+    else:
+        diag_fund = {"motivosFicha": {}, "motivosLote": [], "motivosTTM": {},
+                     "crumb": data_source.estado_crumb()}
     diag_fund = dict(diag_fund or {})
+    en_vivos = [fund.get(t) or {} for t in vivos]
+    diag_fund.update({
+        "pedidos": len(vivos),
+        "conCapitalizacion": sum(1 for d in en_vivos if isinstance(d.get("capB"), (int, float))),
+        "conCrecimiento": sum(1 for d in en_vivos if isinstance(d.get("crecBpa"), (int, float))),
+        "conCrecVentas": sum(1 for d in en_vivos if isinstance(d.get("crecVentas"), (int, float))),
+        "conCrecimientoTTM": sum(1 for d in en_vivos if d.get("crecFuente") == "ttm"),
+        "conCrecimientoTrimestral": sum(1 for d in en_vivos if d.get("crecFuente") == "trimestral"),
+        "conCrecimientoAnual": sum(1 for d in en_vivos if d.get("crecFuente") == "anual"),
+        "pedidasAYahoo": len(faltan_y),
+    })
     diag_fund["tradingview"] = diag_tv
+    diag_fund["sec"] = diag_sec
     # LA CAPITALIZACION YA VINO GRATIS EN EL LOTE.
     # Es el mismo endpoint que trajo precio y medias, asi que no cuesta ni una
     # peticion extra. Se usa SOLO para rellenar lo que fundamentales() no
@@ -1737,10 +1873,12 @@ def _analizar(universo, serie_5y, indice_5y, umbrales, nucleo=None, rotacion=Non
             # demas: sin capitalizacion, "0 candidatas" no quiere decir que no
             # hubiera ninguna, quiere decir que el embudo no pudo terminar.
             f"ATENCIÓN: ninguna de las {diag_fund['pedidos']} acciones que llegaron "
-            f"al filtro de capitalización trajo ese dato desde Yahoo, así que el "
-            f"embudo se cortó ahí y el resultado NO es comparable con TradingView. "
-            f"No es que no hubiera candidatas: es que no se pudieron evaluar."
-        ] if diag_fund.get("pedidos") and diag_fund.get("conCapitalizacion") == 0 else []) + ([
+            f"al filtro de capitalización trajo ese dato (ni TradingView, ni la SEC, "
+            f"ni Yahoo, ni Nasdaq), así que el embudo se cortó ahí y el resultado NO "
+            f"es comparable con TradingView. No es que no hubiera candidatas: es que "
+            f"no se pudieron evaluar."
+        ] if diag_fund.get("pedidos") and diag_fund.get("conCapitalizacion") == 0 else [])
+        + _notas_fuentes(diag_tv, diag_sec, tv) + ([
             # Va antes que el aviso general de cobertura porque es mas grave:
             # con el nucleo a medias, el resultado no es comparable ni con la
             # corrida de ayer ni con TradingView.
@@ -1793,9 +1931,11 @@ def _analizar(universo, serie_5y, indice_5y, umbrales, nucleo=None, rotacion=Non
         ] if sin_fund_revisados else []) + [
             (f"El crecimiento se midió en TTM (últimos 12 meses contra los 12 "
              f"anteriores, igual que TradingView) en {diag_fund.get('conCrecimientoTTM', 0)} "
-             f"acciones, y en trimestral YoY en "
-             f"{diag_fund.get('conCrecimientoTrimestral', 0)} donde Yahoo no entregó "
-             f"los ocho trimestres. Cada acción dice cuál se le aplicó."),
+             f"acciones"
+             + (f", en año fiscal contra el anterior en {diag_fund['conCrecimientoAnual']} "
+                f"(reportan solo años a la SEC)" if diag_fund.get("conCrecimientoAnual") else "")
+             + f", y en trimestral YoY en {diag_fund.get('conCrecimientoTrimestral', 0)} "
+             f"donde solo Yahoo lo entregó. Cada acción dice cuál se le aplicó."),
             "La capitalización se evalúa junto al crecimiento y no antes de la "
             "tendencia: los tres salen de la misma consulta, y pedirla para las "
             f"{len(metricas)} costaría cientos de peticiones desperdiciadas.",
